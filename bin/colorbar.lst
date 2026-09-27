@@ -1,0 +1,1565 @@
+     1                                  ; ============================================================================
+     2                                  ; COLORBAR.ASM (v 1.1) - Hidden graphics mode demo for Olivetti Prodest PC1
+     3                                  ; Hidden 160x200x16 Graphics Mode
+     4                                  ; v1.1: Switched all V6355D I/O to canonical full 0x3Dx ports (via DX) so the
+     5                                  ;       demo also runs correctly on SerdaVision in AT-class 286/386/486 PCs.
+     6                                  ; Written for NASM - NEC V40 (80186 compatible)
+     7                                  ; By Retro Erik - 2026 using VS Code with Co-Pilot
+     8                                  ;
+     9                                  ; Controls:
+    10                                  ;   SPACE - Cycle palette colors (random from 512-color palette)
+    11                                  ;   W     - Reset to startup screen (CGA palette, 16 bars)
+    12                                  ;   A     - Cycle border color (0-15)   
+    13                                  ;   Q     - Draw random colored circle(ish)
+    14                                  ;   D     - Gradient dither demo (cycles Red→Green→Blue→Gray on each press)
+    15                                  ;   T     - Draw test pattern (10x10 grid, 8 color boxes, gradient)
+    16                                  ;   0     - Set bar width to 10 pixels (fills entire screen width)
+    17                                  ;   1-9   - Set bar width to 1-9 pixels (16 bars from left edge)
+    18                                  ;   ESC   - Exit to DOS in text mode
+    19                                  ; ============================================================================
+    20                                  
+    21                                  [BITS 16]
+    22                                  [ORG 0x100]
+    23                                  
+    24                                  ; ============================================================================
+    25                                  ; Constants
+    26                                  ; ============================================================================
+    27                                  
+    28                                  ; --- Video Memory ---
+    29                                  VIDEO_SEG       equ 0xB000      ; PC1 video RAM segment (not B800 like standard CGA!)
+    30                                  
+    31                                  ; --- Yamaha V6355D I/O Ports ---
+    32                                  ; PC1 aliases: D8/D9/DD/DE and 3D8/3D9/3DD/3DE all reach the same V6355D
+    33                                  ; registers on real PC1 hardware. This source deliberately uses the full
+    34                                  ; 3D* ports so it is also safe for SerdaVision on AT-class 286/386/486
+    35                                  ; machines, where the short D8/D9/DD/DE addresses overlap the second DMA
+    36                                  ; controller's port range. Full ports work fine on the real PC1 too, since
+    37                                  ; they are aliases there.
+    38                                  PORT_REG_ADDR   equ 0x3DD       ; Register Bank Address Port (select register 0x00-0x7F)
+    39                                  PORT_REG_DATA   equ 0x3DE       ; Register Bank Data Port (read/write selected register)
+    40                                  PORT_MODE       equ 0x3D8       ; Mode Control Register (CGA compatible + extensions)
+    41                                  PORT_COLOR      equ 0x3D9       ; Color Select Register (border color, palette index 0-15)
+    42                                  
+    43                                  ; ============================================================================
+    44                                  ; V6355_OUT - write AL to a full V6355D port (>0xFF) through DX
+    45                                  ; An x86 immediate-port OUT only encodes an 8-bit port number, so ports above
+    46                                  ; 0xFF must go through DX. This macro preserves DX around the write.
+    47                                  ; ============================================================================
+    48                                  %macro V6355_OUT 1
+    49                                      push dx
+    50                                      mov dx, %1
+    51                                      out dx, al
+    52                                      pop dx
+    53                                  %endmacro
+    54                                  
+    55                                  ; --- Screen Dimensions (160x200x16 hidden mode) ---
+    56                                  SCREEN_WIDTH    equ 160         ; Horizontal resolution in pixels
+    57                                  SCREEN_HEIGHT   equ 200         ; Vertical resolution in pixels
+    58                                  BYTES_PER_ROW   equ 80          ; 160 pixels / 2 pixels per byte (packed nibbles)
+    59                                  
+    60                                  ; --- Keyboard ASCII Codes ---
+    61                                  KEY_ESC         equ 0x1B        ; Escape key (exit program)
+    62                                  KEY_SPACE       equ 0x20        ; Space bar (randomize palette)
+    63                                  
+    64                                  ; ============================================================================
+    65                                  ; Main Program Entry Point
+    66                                  ; ============================================================================
+    67                                  main:
+    68                                      ; Check for /? or /h command line argument
+    69 00000000 E83D06                      call check_help_arg
+    70 00000003 7202                        jc .show_help               ; CF set = show help and exit
+    71 00000005 EB08                        jmp .start_program
+    72                                      
+    73                                  .show_help:
+    74 00000007 E86006                      call print_help
+    75 0000000A B8004C                      mov ax, 0x4C00              ; Exit to DOS
+    76 0000000D CD21                        int 0x21
+    77                                      
+    78                                  .start_program:
+    79                                      ; Save original video mode
+    80 0000000F B40F                        mov ah, 0x0F
+    81 00000011 CD10                        int 0x10                    ; Get current video mode
+    82 00000013 A2[2609]                    mov [orig_video_mode], al   ; Save mode in AL
+    83                                      
+    84                                      ; Save original text attribute (read from screen position 0,0)
+    85 00000016 B408                        mov ah, 0x08
+    86 00000018 B700                        mov bh, 0                   ; Page 0
+    87 0000001A CD10                        int 0x10                    ; Get char+attr at cursor
+    88 0000001C 8826[2709]                  mov [orig_text_attr], ah    ; Save attribute in AH
+    89                                      
+    90                                      ; Initialize random seed from timer
+    91 00000020 E8F605                      call init_random
+    92                                      
+    93                                      ; Enable the hidden 160x200x16 graphics mode
+    94 00000023 E89900                      call enable_graphics_mode
+    95                                      
+    96                                      ; Initialize screen with CGA colors and 16 bars
+    97 00000026 E89E05                      call reset_screen
+    98                                      
+    99                                  .main_loop:
+   100                                      ; Wait for keypress (AH = scan code, AL = ASCII)
+   101 00000029 E80F06                      call wait_key
+   102                                      
+   103                                      ; Convert lowercase to uppercase for easier comparison
+   104 0000002C 3C61                        cmp al, 'a'
+   105 0000002E 7206                        jb .check_keys
+   106 00000030 3C7A                        cmp al, 'z'
+   107 00000032 7702                        ja .check_keys
+   108 00000034 2C20                        sub al, 32              ; Convert to uppercase
+   109                                      
+   110                                  .check_keys:
+   111                                      ; ESC - Exit program
+   112 00000036 3C1B                        cmp al, KEY_ESC
+   113 00000038 7459                        je .exit_program
+   114                                      
+   115                                      ; SPACE - Randomize palette
+   116 0000003A 3C20                        cmp al, KEY_SPACE
+   117 0000003C 7508                        jne .not_space
+   118 0000003E E82004                      call generate_random_palette
+   119 00000041 E80301                      call set_palette
+   120 00000044 EBE3                        jmp .main_loop
+   121                                  .not_space:
+   122                                      
+   123                                      ; W - Reset to startup screen
+   124 00000046 3C57                        cmp al, 'W'
+   125 00000048 7505                        jne .not_w
+   126 0000004A E87A05                      call reset_screen
+   127 0000004D EBDA                        jmp .main_loop
+   128                                  .not_w:
+   129                                      
+   130                                      ; A - Cycle border color
+   131 0000004F 3C41                        cmp al, 'A'
+   132 00000051 7505                        jne .not_a
+   133 00000053 E89E01                      call cycle_border
+   134 00000056 EBD1                        jmp .main_loop
+   135                                  .not_a:
+   136                                      
+   137                                      ; Q - Draw random circle
+   138 00000058 3C51                        cmp al, 'Q'
+   139 0000005A 7505                        jne .not_q
+   140 0000005C E8A902                      call draw_circle
+   141 0000005F EBC8                        jmp .main_loop
+   142                                  .not_q:
+   143                                  
+   144                                      ; T - Draw test pattern
+   145 00000061 3C54                        cmp al, 'T'
+   146 00000063 7505                        jne .not_t
+   147 00000065 E89F01                      call draw_test_pattern
+   148 00000068 EBBF                        jmp .main_loop
+   149                                  .not_t:
+   150                                  
+   151                                      ; D - Gradient dither demo (cycles color on each press)
+   152 0000006A 3C44                        cmp al, 'D'
+   153 0000006C 7505                        jne .not_d
+   154 0000006E E82604                      call draw_gradient
+   155 00000071 EBB6                        jmp .main_loop
+   156                                  .not_d:
+   157                                  
+   158                                      ; 0 - Bar width 10 (fills screen)
+   159 00000073 3C30                        cmp al, '0'
+   160 00000075 750A                        jne .not_zero
+   161 00000077 C606[2309]0A                mov byte [bar_width], 10
+   162 0000007C E8F600                      call draw_color_bars
+   163 0000007F EBA8                        jmp .main_loop
+   164                                  .not_zero:
+   165                                      
+   166                                      ; 1-9 - Bar width 1-9 pixels
+   167 00000081 3C31                        cmp al, '1'
+   168 00000083 72A4                        jb .main_loop
+   169 00000085 3C39                        cmp al, '9'
+   170 00000087 77A0                        ja .main_loop
+   171 00000089 2C30                        sub al, '0'             ; Convert ASCII to number
+   172 0000008B A2[2309]                    mov [bar_width], al
+   173 0000008E E8E400                      call draw_color_bars
+   174 00000091 EB96                        jmp .main_loop
+   175                                      
+   176                                  .exit_program:
+   177                                      ; Reset palette to CGA defaults before exiting
+   178 00000093 E85005                      call set_cga_palette
+   179 00000096 E8AE00                      call set_palette
+   180                                      
+   181                                      ; Disable graphics mode (return to text mode)
+   182 00000099 E86600                      call disable_graphics_mode
+   183                                      
+   184                                      ; Restore original video mode
+   185 0000009C B400                        mov ah, 0x00
+   186 0000009E A0[2609]                    mov al, [orig_video_mode]
+   187 000000A1 CD10                        int 0x10
+   188                                      
+   189                                      ; Clear screen with original text attribute
+   190 000000A3 B406                        mov ah, 0x06                ; Scroll up function
+   191 000000A5 B000                        mov al, 0                   ; Clear entire window
+   192 000000A7 8A3E[2709]                  mov bh, [orig_text_attr]    ; Use original attribute
+   193 000000AB 31C9                        xor cx, cx                  ; Upper left (0,0)
+   194 000000AD BA4F18                      mov dx, 0x184F              ; Lower right (24,79)
+   195 000000B0 CD10                        int 0x10
+   196                                      
+   197                                      ; Set cursor to top-left
+   198 000000B2 B402                        mov ah, 0x02
+   199 000000B4 30FF                        xor bh, bh                  ; Page 0
+   200 000000B6 31D2                        xor dx, dx                  ; Row 0, Col 0
+   201 000000B8 CD10                        int 0x10
+   202                                      
+   203                                      ; Exit to DOS
+   204 000000BA B8004C                      mov ax, 0x4C00
+   205 000000BD CD21                        int 0x21
+   206                                  
+   207                                  ; ============================================================================
+   208                                  ; enable_graphics_mode - Olivetti Prodest PC1 hidden 160x200x16 graphics mode
+   209                                  ; Configures Yamaha V6355D for hidden 160x200x16 graphics mode:
+   210                                  ; - Sets 8-bit bus mode (PC1 has 8-bit bus, NOT 16-bit!)
+   211                                  ; - Sets PAL timing (50Hz, 200 lines)
+   212                                  ; - Enables 16-color mode (planar logic, custom palette)
+   213                                  ; - Sets border color to black
+   214                                  ; - Ensures safe defaults for PC1 hardware (no page mode, CRT timing)
+   215                                  ; ---------------------------------------------------------------------------
+   216                                  enable_graphics_mode:
+   217 000000BF 50                          push ax
+   218 000000C0 52                          push dx
+   219                                      
+   220                                      ; BIOS Mode 4: CGA 320x200 graphics, sets CRTC for 15.7kHz sync
+   221 000000C1 B80400                      mov ax, 0x0004
+   222 000000C4 CD10                        int 0x10
+   223                                      
+   224                                      ; --- CONFIGURATION MODE REGISTER (Register 0x67) --- 
+   225                                      ; Not necessary for video initialization but kept for documentation purpose.
+   226                                      ; Sets V6355D register 0x67 to 0x18:
+   227                                      ; Bit 7: [0] 16-bit bus mode OFF - MUST be 0 on PC1's 8-bit bus!
+   228                                      ;            If set on 8-bit bus, controller can only access odd bytes of VRAM.
+   229                                      ; Bit 6: [0] 4-page video RAM OFF (PC1's only have 16KB DRAM)
+   230                                      ; Bit 5: [0] LCD control period (CRT timing)
+   231                                      ; Bit 4: [1] Display timing/centering (see datasheet)
+   232                                      ; Bit 3: [1] Display timing/centering (see datasheet)
+   233                                      ; Bits 0-2: [000] Horizontal centering offset (default) Range: 0-31 (5 bits total)
+   234                                      ; Binary: 00011000b (0x18)
+   235 000000C6 B067                        mov al, 0x67
+   236 000000C8 BADD03                      mov dx, PORT_REG_ADDR
+   237 000000CB EE                          out dx, al
+   238 000000CC EB00                        jmp short $+2
+   239 000000CE B018                        mov al, 0x18            ; 8-bit bus, no paging, h-position=24
+   240 000000D0 BADE03                      mov dx, PORT_REG_DATA
+   241 000000D3 EE                          out dx, al
+   242 000000D4 EB00                        jmp short $+2
+   243                                      
+   244                                      ; --- SET MONITOR CONTROL REGISTER (Register 0x65) FIRST ---
+   245                                      ; Not necessary for video initialization but kept for documentation purpose.
+   246                                      ; This register sets operational requirements for the video interface.
+   247                                      ; Per 6355 LCDC manual Table 14-28 and Table 14-21:
+   248                                      ; Bit 0-1: [01] Vertical line count = 200 lines (01b not 00b which equals 192 lines)
+   249                                      ; Bit 2: [0] Horizontal pixel width = 320 or 640 pixels (standard)
+   250                                      ; Bit 3: [1] TV Standard = PAL/SECAM (Norway/EU)
+   251                                      ; Bit 4: [0] Color/Monochrome = IBM PC-compatible color mode
+   252                                      ; Bit 5: [0] CRT vs LCD = Raster-scan CRT (SCART monitor)
+   253                                      ; Bit 6: [0] RAM type = Dynamic RAM
+   254                                      ; Bit 7: [0] Input device = Light-pen
+   255                                      ;
+   256                                      ; Binary: 0 0 0 0 1 0 0 1
+   257                                      ;         │ │ │ │ │ │ │ └─ Bit 0: Vertical height of screen: 0 => 192, 1 => 200; 2 => 204
+   258                                      ;         │ │ │ │ │ │ └─── Bit 1: Vertical height of screen: 0 => 192, 1 => 200; 2 => 204
+   259                                      ;         │ │ │ │ │ └───── Bit 2: Width of screen: 0 => 640 / 320, 1 => 512 / 256
+   260                                      ;         │ │ │ │ └─────── Bit 3: Vertical refresh: Set for 50Hz, clear for 60Hz
+   261                                      ;         │ │ │ └───────── Bit 4: Monitor type: Set for MDA, clear for CGA
+   262                                      ;         │ │ └─────────── Bit 5: CRT (SCART) mode
+   263                                      ;         │ └───────────── Bit 6: Dynamic RAM
+   264                                      ;         └─────────────── Bit 7: Light-pen
+   265                                      ;
+   266                                      ; Value: 0x09 (00001001b) = 200 lines, PAL, color, CRT
+   267                                      ; Access via Register Bank: PORT_REG_ADDR (0xDD) / PORT_REG_DATA (0xDE)
+   268 000000D6 B065                        mov al, 0x65
+   269 000000D8 BADD03                      mov dx, PORT_REG_ADDR
+   270 000000DB EE                          out dx, al
+   271 000000DC EB00                        jmp short $+2
+   272 000000DE B009                        mov al, 0x09
+   273 000000E0 BADE03                      mov dx, PORT_REG_DATA
+   274 000000E3 EE                          out dx, al
+   275 000000E4 EB00                        jmp short $+2
+   276                                      
+   277                                      ; --- UNLOCK 16-COLOR MODE (Port 0x3D8, value 0x4A) ---
+   278                                      ; This is the CGA Mode Control Register, but the PC1's Yamaha V6355D 
+   279                                      ; repurposes several bits for extended functionality.
+   280                                      ;
+   281                                      ; Standard CGA bits (IBM PC/XT compatible):
+   282                                      ; Bit 0: [0] Text mode column width (0 = 40×25, 1 = 80×25)
+   283                                      ; Bit 1: [1] Graphics mode enable (0 = text, 1 = graphics)
+   284                                      ; Bit 2: [0] Video signal type (0 = color burst, 1 = mono)
+   285                                      ; Bit 3: [1] Video enable (0 = blank, 1 = display)
+   286                                      ; Bit 4: [0] High-res graphics (0 = 320x200, 1 = 640x200)
+   287                                      ;
+   288                                      ; Extended PC1/Yamaha V6355D bits:
+   289                                      ; Bit 5: [0] Blink/Background (text mode only)
+   290                                      ; Bit 6: [1] MODE UNLOCK (Yamaha extension)
+   291                                      ;         1 = Enable 16-color planar logic (160x200)
+   292                                      ;         0 = Standard 4-color CGA mode
+   293                                      ; Bit 7: [0] STANDBY MODE (V6355D Datasheet)
+   294                                      ;         0 = Normal operation
+   295                                      ;         1 = Power save mode (display blank)
+   296                                      ;
+   297                                      ; Value 0x4A = 01001010b
+   298                                      ;   Bit 6 = 1 (MODE UNLOCK: enable 16-color planar)
+   299                                      ;   Bit 3 = 1 (Video enable)
+   300                                      ;   Bit 1 = 1 (Graphics mode)
+   301                                      ;   All other bits = 0
+   302 000000E6 B04A                        mov al, 0x4A
+   303 000000E8 BAD803                      mov dx, PORT_MODE
+   304 000000EB EE                          out dx, al
+   305 000000EC EB00                        jmp short $+2
+   306 000000EE EB00                        jmp short $+2
+   307                                      
+   308                                      ; Port 0x3D9: 0x00 = black border
+   309 000000F0 C606[2409]00                mov byte [border_color], 0
+   310 000000F5 30C0                        xor al, al
+   311 000000F7 BAD903                      mov dx, PORT_COLOR
+   312 000000FA EE                          out dx, al
+   313 000000FB EB00                        jmp short $+2
+   314 000000FD EB00                        jmp short $+2
+   315                                      
+   316 000000FF 5A                          pop dx
+   317 00000100 58                          pop ax
+   318 00000101 C3                          ret
+   319                                  
+   320                                  ; ============================================================================
+   321                                  ; disable_graphics_mode - Disable the hidden graphics mode
+   322                                  ; Must reset V6355 registers before BIOS mode switch
+   323                                  ; ============================================================================
+   324                                  disable_graphics_mode:
+   325 00000102 50                          push ax
+   326 00000103 52                          push dx
+   327                                      
+   328                                      ; --- RESET CONFIGURATION MODE REGISTER (Register 0x67) ---
+   329                                      ; Sets V6355D register 0x67 to 0x00:
+   330                                      ; Bit 7: [0] 16-bit bus mode OFF (8-bit bus for PC1)
+   331                                      ; Bit 6: [0] 4-page video RAM OFF
+   332                                      ; Bit 5: [0] LCD control period (CRT timing)
+   333                                      ; Bits 0-4: [00000] Horizontal position (default)
+   334                                      ; Binary: 00000000b
+   335 00000104 B067                        mov al, 0x67            ; Select register 0x67
+   336 00000106 BADD03                      mov dx, PORT_REG_ADDR
+   337 00000109 EE                          out dx, al              ; Register Bank Address Port
+   338 0000010A EB00                        jmp short $+2           ; I/O delay
+   339 0000010C B000                        mov al, 0x00            ; Reset to defaults
+   340 0000010E BADE03                      mov dx, PORT_REG_DATA
+   341 00000111 EE                          out dx, al              ; Register Bank Data Port
+   342 00000112 EB00                        jmp short $+2           ; I/O delay
+   343                                      
+   344                                      ; --- RESET MONITOR CONTROL REGISTER (Register 0x65) ---
+   345                                      ; Value: 09h (00001001b) - CORRECTED for 200 lines (bits 0-1 = 01b, not 00b)
+   346                                      ; This sets: 200 lines, standard pixels, PAL, color, CRT, dynamic RAM
+   347                                      ;
+   348                                      ; Access via Register Bank: Port 0x3DD (address) / Port 0x3DE (data)
+   349                                      ; Per 6355 LCDC port map: 0x3DD = Register Bank Address, 0x3DE = Register Bank Data
+   350                                      ; Note: On PC1, 0xDD/0xDE and 0x3DD/0x3DE are aliases and function identically.
+   351 00000114 B065                        mov al, 0x65            ; Select register 0x65
+   352 00000116 BADD03                      mov dx, PORT_REG_ADDR
+   353 00000119 EE                          out dx, al              ; Register Bank Address Port
+   354 0000011A EB00                        jmp short $+2           ; I/O delay
+   355 0000011C B009                        mov al, 0x09            ; Keep 200 lines, PAL (safe default)
+   356 0000011E BADE03                      mov dx, PORT_REG_DATA
+   357 00000121 EE                          out dx, al              ; Register Bank Data Port
+   358 00000122 EB00                        jmp short $+2           ; I/O delay
+   359                                      
+   360                                      ; --- RESET 16-COLOR MODE (Port 0x3D8, value 0x28) ---
+   361                                      ; Reset mode control port to standard CGA mode
+   362                                      ; 0x28 = text mode (bit 5=1 blink, bit 3=1 video on)
+   363 00000124 B028                        mov al, 0x28
+   364 00000126 BAD803                      mov dx, PORT_MODE
+   365 00000129 EE                          out dx, al
+   366 0000012A EB00                        jmp short $+2
+   367                                      
+   368 0000012C 5A                          pop dx
+   369 0000012D 58                          pop ax
+   370 0000012E C3                          ret
+   371                                  
+   372                                  ; ============================================================================
+   373                                  ; clear_screen - Clear video memory to black (color 0)
+   374                                  ; ============================================================================
+   375                                  clear_screen:
+   376 0000012F 50                          push ax
+   377 00000130 51                          push cx
+   378 00000131 57                          push di
+   379 00000132 06                          push es
+   380                                      
+   381 00000133 B800B0                      mov ax, VIDEO_SEG
+   382 00000136 8EC0                        mov es, ax
+   383 00000138 31FF                        xor di, di
+   384 0000013A B90020                      mov cx, 8192            ; 16KB = 8192 words (0x4000 bytes)
+   385 0000013D 31C0                        xor ax, ax              ; Fill with 0x0000
+   386 0000013F FC                          cld
+   387 00000140 F3AB                        rep stosw
+   388                                      
+   389 00000142 07                          pop es
+   390 00000143 5F                          pop di
+   391 00000144 59                          pop cx
+   392 00000145 58                          pop ax
+   393 00000146 C3                          ret
+   394                                  
+   395                                  ; ============================================================================
+   396                                  ; set_palette - Write the 16-color palette to the 6355 chip
+   397                                  ;   MOV DX,3DDh / MOV AL,0x40 / OUT DX,AL  ; Enable palette write
+   398                                  ;   Loop with OUT DX,AL to port 0x3DE      ; Output 32 bytes with I/O delays
+   399                                  ;   MOV DX,3DDh / MOV AL,0x80 / OUT DX,AL  ; Disable palette write
+   400                                  ;
+   401                                  ; Palette format: 32 bytes (16 colors × 2 bytes each)
+   402                                  ;   Byte 1: Red intensity (bits 0-2, values 0-7)
+   403                                  ;   Byte 2: Green (bits 4-6) + Blue (bits 0-2)
+   404                                  ; ============================================================================
+   405                                  set_palette:
+   406 00000147 50                          push ax
+   407 00000148 51                          push cx
+   408 00000149 56                          push si
+   409 0000014A 52                          push dx
+   410                                      
+   411 0000014B FA                          cli                     ; Disable interrupts during palette write
+   412                                      
+   413                                      ; Enable palette write mode (write 0x40 to full port 0x3DD)
+   414 0000014C BADD03                      mov dx, PORT_REG_ADDR
+   415 0000014F B040                        mov al, 0x40
+   416 00000151 EE                          out dx, al
+   417 00000152 EB00                        jmp short $+2           ; I/O delay
+   418 00000154 EB00                        jmp short $+2
+   419                                      
+   420                                      ; Write 32 bytes of palette data with I/O delays (PC1 hardware needs this!)
+   421 00000156 BE[2D09]                    mov si, palette
+   422 00000159 B92000                      mov cx, 32              ; 16 colors × 2 bytes
+   423 0000015C BADE03                      mov dx, PORT_REG_DATA   ; DX stays on the data port for the whole loop
+   424                                      
+   425                                  .pal_write_loop:
+   426 0000015F AC                          lodsb                   ; Load byte from DS:SI into AL, inc SI
+   427 00000160 EE                          out dx, al              ; Write to full port 0x3DE
+   428 00000161 EB00                        jmp short $+2           ; I/O delay
+   429 00000163 E2FA                        loop .pal_write_loop
+   430                                      
+   431                                      ; Disable palette write mode (write 0x80 to full port 0x3DD)
+   432 00000165 EB00                        jmp short $+2           ; Extra delay before mode change
+   433 00000167 BADD03                      mov dx, PORT_REG_ADDR
+   434 0000016A B080                        mov al, 0x80
+   435 0000016C EE                          out dx, al
+   436 0000016D EB00                        jmp short $+2           ; I/O delay
+   437                                      
+   438 0000016F FB                          sti                     ; Re-enable interrupts
+   439                                      
+   440 00000170 5A                          pop dx
+   441 00000171 5E                          pop si
+   442 00000172 59                          pop cx
+   443 00000173 58                          pop ax
+   444 00000174 C3                          ret
+   445                                  
+   446                                  ; ============================================================================
+   447                                  ; draw_color_bars - Draw 16 vertical color bars on screen
+   448                                  ; Uses [bar_width] to set pixel width of each bar (1-10 pixels)
+   449                                  ; Always draws exactly 16 bars, starting from left edge
+   450                                  ; Color 0 = black (matches border)
+   451                                  ; Remaining pixels after 16 bars stay black
+   452                                  ; ============================================================================
+   453                                  draw_color_bars:
+   454 00000175 50                          push ax
+   455 00000176 53                          push bx
+   456 00000177 51                          push cx
+   457 00000178 52                          push dx
+   458 00000179 57                          push di
+   459 0000017A 56                          push si
+   460 0000017B 06                          push es
+   461                                      
+   462                                      ; First clear the screen (fills with black/color 0)
+   463 0000017C E8B0FF                      call clear_screen
+   464                                      
+   465 0000017F B800B0                      mov ax, VIDEO_SEG
+   466 00000182 8EC0                        mov es, ax
+   467                                      
+   468                                      ; Calculate total width of all 16 bars
+   469 00000184 A0[2309]                    mov al, [bar_width]
+   470 00000187 30E4                        xor ah, ah
+   471 00000189 C1E004                      shl ax, 4               ; AX = bar_width * 16 = total pixels for all bars
+   472 0000018C 3DA000                      cmp ax, 160
+   473 0000018F 7603                        jbe .width_ok
+   474 00000191 B8A000                      mov ax, 160             ; Cap at screen width
+   475                                  .width_ok:
+   476 00000194 A3[F201]                    mov [bars_total_width], ax
+   477                                      
+   478                                      ; Draw all 200 rows using fast byte writes
+   479 00000197 31F6                        xor si, si              ; SI = row counter (0-199)
+   480                                      
+   481                                  .row_loop:
+   482                                      ; Calculate base offset for this row
+   483                                      ; Even rows: offset = (row/2) * 80
+   484                                      ; Odd rows:  offset = 0x2000 + (row/2) * 80
+   485 00000199 89F0                        mov ax, si
+   486 0000019B D1E8                        shr ax, 1               ; AX = row / 2
+   487 0000019D BB5000                      mov bx, 80
+   488 000001A0 F7E3                        mul bx                  ; AX = (row/2) * 80
+   489 000001A2 89C7                        mov di, ax
+   490 000001A4 F7C60100                    test si, 1              ; Check if odd row
+   491 000001A8 7404                        jz .even_row
+   492 000001AA 81C70020                    add di, 0x2000          ; Odd rows start at 0x2000
+   493                                  .even_row:
+   494                                      
+   495                                      ; For each row, write bytes for the bar area only
+   496 000001AE 31DB                        xor bx, bx              ; BX = pixel position (0-159)
+   497                                      
+   498                                  .pixel_loop:
+   499                                      ; Check if we're past all 16 bars
+   500 000001B0 3B1E[F201]                  cmp bx, [bars_total_width]
+   501 000001B4 732D                        jae .row_done           ; Past bar area, rest stays black
+   502                                      
+   503                                      ; Calculate which color this pixel belongs to
+   504 000001B6 89D8                        mov ax, bx
+   505 000001B8 8A0E[2309]                  mov cl, [bar_width]
+   506 000001BC 30ED                        xor ch, ch
+   507 000001BE F6F1                        div cl                  ; AL = pixel / bar_width = color index (0-15)
+   508 000001C0 88C2                        mov dl, al              ; DL = left pixel color
+   509                                      
+   510                                      ; Get right pixel color (pixel + 1)
+   511 000001C2 89D8                        mov ax, bx
+   512 000001C4 40                          inc ax
+   513 000001C5 3B06[F201]                  cmp ax, [bars_total_width]
+   514 000001C9 7304                        jae .right_black        ; Right pixel is past bar area
+   515 000001CB F6F1                        div cl                  ; AL = (pixel+1) / bar_width
+   516 000001CD EB02                        jmp .combine
+   517                                      
+   518                                  .right_black:
+   519 000001CF 30C0                        xor al, al              ; Right pixel is black (color 0)
+   520                                      
+   521                                  .combine:
+   522                                      ; DL = left color, AL = right color
+   523                                      ; Combine: byte = (left << 4) | right
+   524 000001D1 C0E204                      shl dl, 4
+   525 000001D4 08C2                        or dl, al
+   526                                      
+   527                                      ; Write byte to video memory
+   528 000001D6 268815                      mov [es:di], dl
+   529 000001D9 47                          inc di
+   530                                      
+   531                                      ; Advance by 2 pixels
+   532 000001DA 83C302                      add bx, 2
+   533 000001DD 81FBA000                    cmp bx, 160
+   534 000001E1 72CD                        jb .pixel_loop
+   535                                      
+   536                                  .row_done:
+   537                                      ; Next row
+   538 000001E3 46                          inc si
+   539 000001E4 81FEC800                    cmp si, 200
+   540 000001E8 72AF                        jb .row_loop
+   541                                      
+   542 000001EA 07                          pop es
+   543 000001EB 5E                          pop si
+   544 000001EC 5F                          pop di
+   545 000001ED 5A                          pop dx
+   546 000001EE 59                          pop cx
+   547 000001EF 5B                          pop bx
+   548 000001F0 58                          pop ax
+   549 000001F1 C3                          ret
+   550                                  
+   551 000001F2 A000                    bars_total_width: dw 160    ; Total width of all 16 bars in pixels
+   552                                  
+   553                                  ; ============================================================================
+   554                                  ; cycle_border - Cycle the border color 0-15
+   555                                  ; ============================================================================
+   556                                  cycle_border:
+   557 000001F4 50                          push ax
+   558 000001F5 52                          push dx
+   559                                      
+   560 000001F6 A0[2409]                    mov al, [border_color]
+   561 000001F9 FEC0                        inc al
+   562 000001FB 240F                        and al, 0x0F            ; Keep in range 0-15
+   563 000001FD A2[2409]                    mov [border_color], al
+   564                                      
+   565                                      ; Output to border color port
+   566 00000200 BAD903                      mov dx, PORT_COLOR
+   567 00000203 EE                          out dx, al
+   568                                      
+   569 00000204 5A                          pop dx
+   570 00000205 58                          pop ax
+   571 00000206 C3                          ret
+   572                                  
+   573                                  ; ============================================================================
+   574                                  ; draw_test_pattern - Draw test pattern with grid, color boxes, and gradient
+   575                                  ; - 10x10 white grid (16x20 pixel cells)
+   576                                  ; - 8 bright CGA color boxes (10x40 pixels each, centered)
+   577                                  ; - Black-to-white dither gradient (80x21 pixels, below color boxes)
+   578                                  ;   Uses 8 true grey levels from 512-color palette (R=G=B, 0-7)
+   579                                  ; ============================================================================
+   580                                  draw_test_pattern:
+   581 00000207 50                          push ax
+   582 00000208 53                          push bx
+   583 00000209 51                          push cx
+   584 0000020A 52                          push dx
+   585 0000020B 57                          push di
+   586 0000020C 56                          push si
+   587 0000020D 06                          push es
+   588                                      
+   589                                      ; Set up palette with 8 grey levels (0-7) + 8 CGA bright colors (8-15)
+   590 0000020E E82703                      call setup_test_palette
+   591 00000211 E833FF                      call set_palette
+   592                                      
+   593 00000214 B800B0                      mov ax, VIDEO_SEG
+   594 00000217 8EC0                        mov es, ax
+   595                                      
+   596                                      ; Clear screen first (black background)
+   597 00000219 31FF                        xor di, di
+   598 0000021B B90020                      mov cx, 8192            ; 16KB = 8192 words
+   599 0000021E 31C0                        xor ax, ax
+   600 00000220 F3AB                        rep stosw
+   601                                      
+   602                                      ; --- Draw 10x10 grid (white lines) ---
+   603 00000222 C606[2809]0F                mov byte [circle_color], 15     ; White (CGA color 15)
+   604                                      
+   605                                      ; Draw 11 horizontal lines at Y = 0, 20, 40, ... 180, 199 (last at bottom edge)
+   606 00000227 31DB                        xor bx, bx              ; BX = Y position
+   607                                  .hgrid_loop:
+   608 00000229 C706[2909]0000              mov word [circle_x1], 0
+   609 0000022F C706[2B09]9F00              mov word [circle_x2], 159
+   610 00000235 89D8                        mov ax, bx
+   611 00000237 E89101                      call draw_hline_packed
+   612 0000023A 83C314                      add bx, 20              ; Next grid line
+   613 0000023D 81FBC800                    cmp bx, 200
+   614 00000241 72E6                        jb .hgrid_loop
+   615                                      ; Draw final line at Y=199 (bottom of screen)
+   616 00000243 B8C700                      mov ax, 199
+   617 00000246 E88201                      call draw_hline_packed
+   618                                      
+   619                                      ; Draw 11 vertical lines at X = 0, 16, 32, ... 144, 159 (last at right edge)
+   620 00000249 31DB                        xor bx, bx              ; BX = X position
+   621                                  .vgrid_loop:
+   622                                      ; Draw vertical line at X = BX
+   623 0000024B 31D2                        xor dx, dx              ; DX = Y counter
+   624                                  .vline_y:
+   625 0000024D 81FAC800                    cmp dx, 200
+   626 00000251 7314                        jae .vline_next
+   627                                      
+   628 00000253 891E[2909]                  mov [circle_x1], bx
+   629 00000257 891E[2B09]                  mov [circle_x2], bx
+   630 0000025B 89D0                        mov ax, dx
+   631 0000025D 53                          push bx
+   632 0000025E 52                          push dx
+   633 0000025F E86901                      call draw_hline_packed
+   634 00000262 5A                          pop dx
+   635 00000263 5B                          pop bx
+   636 00000264 42                          inc dx
+   637 00000265 EBE6                        jmp .vline_y
+   638                                      
+   639                                  .vline_next:
+   640 00000267 83C310                      add bx, 16              ; Next grid line
+   641 0000026A 81FBA000                    cmp bx, 160
+   642 0000026E 72DB                        jb .vgrid_loop
+   643                                      ; Draw final line at X=159 (right edge)
+   644 00000270 BB9F00                      mov bx, 159
+   645 00000273 31D2                        xor dx, dx
+   646                                  .vline_final:
+   647 00000275 81FAC800                    cmp dx, 200
+   648 00000279 7316                        jae .vgrid_done
+   649 0000027B C706[2909]9F00              mov word [circle_x1], 159
+   650 00000281 C706[2B09]9F00              mov word [circle_x2], 159
+   651 00000287 89D0                        mov ax, dx
+   652 00000289 52                          push dx
+   653 0000028A E83E01                      call draw_hline_packed
+   654 0000028D 5A                          pop dx
+   655 0000028E 42                          inc dx
+   656 0000028F EBE4                        jmp .vline_final
+   657                                  .vgrid_done:
+   658                                      
+   659                                      ; --- Draw 8 color boxes (bright CGA colors 8-15) ---
+   660                                      ; Each box: 10 pixels wide, 40 pixels tall
+   661                                      ; Total width: 80 pixels, centered at X=80 → X = 40 to 119
+   662                                      ; Centered at Y=100 → Y = 80 to 119
+   663                                      
+   664 00000291 B108                        mov cl, 8               ; Start with color 8 (Dark Gray)
+   665 00000293 BB2800                      mov bx, 40              ; Start X position
+   666                                      
+   667                                  .colorbox_loop:
+   668 00000296 80F910                      cmp cl, 16
+   669 00000299 732D                        jae .colorbox_done
+   670                                      
+   671 0000029B 880E[2809]                  mov [circle_color], cl
+   672                                      
+   673                                      ; Draw box from Y=80 to Y=119 (40 rows)
+   674 0000029F BA5000                      mov dx, 80              ; Start Y
+   675                                  .colorbox_row:
+   676 000002A2 83FA78                      cmp dx, 120
+   677 000002A5 731A                        jae .colorbox_next
+   678                                      
+   679 000002A7 891E[2909]                  mov [circle_x1], bx
+   680 000002AB 89D8                        mov ax, bx
+   681 000002AD 83C009                      add ax, 9               ; 10 pixels wide (0-9)
+   682 000002B0 A3[2B09]                    mov [circle_x2], ax
+   683 000002B3 89D0                        mov ax, dx
+   684 000002B5 53                          push bx
+   685 000002B6 51                          push cx
+   686 000002B7 52                          push dx
+   687 000002B8 E81001                      call draw_hline_packed
+   688 000002BB 5A                          pop dx
+   689 000002BC 59                          pop cx
+   690 000002BD 5B                          pop bx
+   691 000002BE 42                          inc dx
+   692 000002BF EBE1                        jmp .colorbox_row
+   693                                      
+   694                                  .colorbox_next:
+   695 000002C1 83C30A                      add bx, 10              ; Next box
+   696 000002C4 FEC1                        inc cl                  ; Next color
+   697 000002C6 EBCE                        jmp .colorbox_loop
+   698                                  .colorbox_done:
+   699                                      
+   700                                      ; --- Draw dither gradient (black to white) ---
+   701                                      ; Width = 80 pixels (X = 40 to 119), Height = 21 pixels
+   702                                      ; Position: Y = 120 to 140 (directly below color boxes)
+   703                                      ; 8 bands × 10 pixels = 80 pixels (solid grey levels 0-7)
+   704                                      
+   705 000002C8 B100                        mov cl, 0               ; Start with grey 0 (black)
+   706 000002CA BB2800                      mov bx, 40              ; Start X position
+   707                                      
+   708                                  .gradbox_loop:
+   709 000002CD 80F908                      cmp cl, 8
+   710 000002D0 732E                        jae .grad_done
+   711                                      
+   712 000002D2 880E[2809]                  mov [circle_color], cl
+   713                                      
+   714                                      ; Draw box from Y=120 to Y=140 (21 rows)
+   715 000002D6 BA7800                      mov dx, 120             ; Start Y
+   716                                  .gradbox_row:
+   717 000002D9 81FA8D00                    cmp dx, 141
+   718 000002DD 731A                        jae .gradbox_next
+   719                                      
+   720 000002DF 891E[2909]                  mov [circle_x1], bx
+   721 000002E3 89D8                        mov ax, bx
+   722 000002E5 83C009                      add ax, 9               ; 10 pixels wide (0-9)
+   723 000002E8 A3[2B09]                    mov [circle_x2], ax
+   724 000002EB 89D0                        mov ax, dx
+   725 000002ED 53                          push bx
+   726 000002EE 51                          push cx
+   727 000002EF 52                          push dx
+   728 000002F0 E8D800                      call draw_hline_packed
+   729 000002F3 5A                          pop dx
+   730 000002F4 59                          pop cx
+   731 000002F5 5B                          pop bx
+   732 000002F6 42                          inc dx
+   733 000002F7 EBE0                        jmp .gradbox_row
+   734                                      
+   735                                  .gradbox_next:
+   736 000002F9 83C30A                      add bx, 10              ; Next box
+   737 000002FC FEC1                        inc cl                  ; Next grey level
+   738 000002FE EBCD                        jmp .gradbox_loop
+   739                                      
+   740                                  .grad_done:
+   741 00000300 07                          pop es
+   742 00000301 5E                          pop si
+   743 00000302 5F                          pop di
+   744 00000303 5A                          pop dx
+   745 00000304 59                          pop cx
+   746 00000305 5B                          pop bx
+   747 00000306 58                          pop ax
+   748 00000307 C3                          ret
+   749                                  
+   750                                  ; ============================================================================
+   751                                  ; draw_circle - Draw a filled circle with RANDOM color
+   752                                  ; Center: (80, 100), Radius: 80 pixels vertically
+   753                                  ; Uses pre-calculated lookup table with aspect ratio correction (1.667:1)
+   754                                  ; for 160x200 resolution on 4:3 display
+   755                                  ; ============================================================================
+   756                                  draw_circle:
+   757                                      ; Pick random color for circle (1-15, not 0 which is black)
+   758 00000308 E81B03                      call random_byte
+   759 0000030B 240F                        and al, 0x0F
+   760 0000030D 7502                        jnz .color_ok
+   761 0000030F FEC0                        inc al                  ; Avoid color 0 (black)
+   762                                  .color_ok:
+   763 00000311 A2[2809]                    mov [circle_color], al
+   764                                      ; Fall through to draw_circle_color
+   765                                  
+   766                                  ; ============================================================================
+   767                                  ; draw_circle_color - Draw a filled circle with color in [circle_color]
+   768                                  ; Center: (80, 100), Radius: 80 pixels vertically
+   769                                  ; Set [circle_color] before calling this routine
+   770                                  ; ============================================================================
+   771                                  draw_circle_color:
+   772 00000314 50                          push ax
+   773 00000315 53                          push bx
+   774 00000316 51                          push cx
+   775 00000317 52                          push dx
+   776 00000318 57                          push di
+   777 00000319 56                          push si
+   778 0000031A 06                          push es
+   779                                      
+   780 0000031B B800B0                      mov ax, VIDEO_SEG
+   781 0000031E 8EC0                        mov es, ax
+   782                                      
+   783                                      ; Draw circle using lookup table
+   784                                      ; Table has 81 entries for dy = 0 to 80
+   785                                      ; We draw from Y=20 to Y=180 (center at 100)
+   786                                      
+   787 00000320 BE[7A03]                    mov si, circle_lut      ; SI points to lookup table
+   788 00000323 B95100                      mov cx, 81              ; 81 scanlines (dy = 0 to 80)
+   789 00000326 BB0000                      mov bx, 0               ; BX = dy offset (0 to 80)
+   790                                      
+   791                                  .draw_loop:
+   792                                      ; Get dx from lookup table
+   793 00000329 8A04                        mov al, [si]
+   794 0000032B 30E4                        xor ah, ah              ; AX = dx (horizontal extent)
+   795                                      
+   796                                      ; Calculate X1 = 80 - dx (clamp to 0)
+   797 0000032D BA5000                      mov dx, 80
+   798 00000330 29C2                        sub dx, ax
+   799 00000332 83FA00                      cmp dx, 0
+   800 00000335 7D02                        jge .x1_ok
+   801 00000337 31D2                        xor dx, dx
+   802                                  .x1_ok:
+   803 00000339 8916[2909]                  mov [circle_x1], dx
+   804                                      
+   805                                      ; Calculate X2 = 80 + dx (clamp to 159)
+   806 0000033D BA5000                      mov dx, 80
+   807 00000340 01C2                        add dx, ax
+   808 00000342 81FA9F00                    cmp dx, 159
+   809 00000346 7E03                        jle .x2_ok
+   810 00000348 BA9F00                      mov dx, 159
+   811                                  .x2_ok:
+   812 0000034B 8916[2B09]                  mov [circle_x2], dx
+   813                                      
+   814                                      ; Draw top half: Y = 100 - dy
+   815 0000034F B86400                      mov ax, 100
+   816 00000352 29D8                        sub ax, bx              ; AX = 100 - dy
+   817 00000354 83F800                      cmp ax, 0
+   818 00000357 7C03                        jl .skip_top
+   819 00000359 E86F00                      call draw_hline_packed
+   820                                  .skip_top:
+   821                                      
+   822                                      ; Draw bottom half: Y = 100 + dy (skip dy=0 to avoid double draw)
+   823 0000035C 83FB00                      cmp bx, 0
+   824 0000035F 740D                        je .next_line
+   825 00000361 B86400                      mov ax, 100
+   826 00000364 01D8                        add ax, bx              ; AX = 100 + dy
+   827 00000366 3DC700                      cmp ax, 199
+   828 00000369 7F03                        jg .next_line
+   829 0000036B E85D00                      call draw_hline_packed
+   830                                      
+   831                                  .next_line:
+   832 0000036E 46                          inc si                  ; Next lookup table entry
+   833 0000036F 43                          inc bx                  ; Next dy
+   834 00000370 E2B7                        loop .draw_loop
+   835                                      
+   836                                  .done:
+   837 00000372 07                          pop es
+   838 00000373 5E                          pop si
+   839 00000374 5F                          pop di
+   840 00000375 5A                          pop dx
+   841 00000376 59                          pop cx
+   842 00000377 5B                          pop bx
+   843 00000378 58                          pop ax
+   844 00000379 C3                          ret
+   845                                  
+   846                                  ; ============================================================================
+   847                                  ; Circle lookup table - Pre-calculated dx values for radius 80 circle
+   848                                  ; Aspect ratio corrected for 160x200 on 4:3 display (factor ~0.833)
+   849                                  ; Index = dy (0 to 80), Value = dx (horizontal half-width)
+   850                                  ; Formula: dx = sqrt(80² - dy²) * 0.833
+   851                                  ; ============================================================================
+   852                                  circle_lut:
+   853 0000037A 4343434343                  db 67, 67, 67, 67, 67   ; dy = 0-4
+   854 0000037F 4242424242                  db 66, 66, 66, 66, 66   ; dy = 5-9
+   855 00000384 4242414141                  db 66, 66, 65, 65, 65   ; dy = 10-14
+   856 00000389 414040403F                  db 65, 64, 64, 64, 63   ; dy = 15-19
+   857 0000038E 3F3E3E3D3D                  db 63, 62, 62, 61, 61   ; dy = 20-24
+   858 00000393 3C3C3B3A3A                  db 60, 60, 59, 58, 58   ; dy = 25-29
+   859 00000398 3938373736                  db 57, 56, 55, 55, 54   ; dy = 30-34
+   860 0000039D 3534333231                  db 53, 52, 51, 50, 49   ; dy = 35-39
+   861 000003A2 302F2E2D2C                  db 48, 47, 46, 45, 44   ; dy = 40-44
+   862 000003A7 2B29282725                  db 43, 41, 40, 39, 37   ; dy = 45-49
+   863 000003AC 2422211F1D                  db 36, 34, 33, 31, 29   ; dy = 50-54
+   864 000003B1 1C1A181614                  db 28, 26, 24, 22, 20   ; dy = 55-59
+   865 000003B6 12100E0C0A                  db 18, 16, 14, 12, 10   ; dy = 60-64
+   866 000003BB 0807060505                  db  8,  7,  6,  5,  5   ; dy = 65-69
+   867 000003C0 0404030302                  db  4,  4,  3,  3,  2   ; dy = 70-74
+   868 000003C5 0201010100                  db  2,  1,  1,  1,  0   ; dy = 75-79
+   869 000003CA 00                          db  0                   ; dy = 80
+   870                                  
+   871                                  ; ============================================================================
+   872                                  ; draw_hline_packed - Draw horizontal line using packed nibbles
+   873                                  ; Input: AX = Y, [circle_x1] = start X, [circle_x2] = end X
+   874                                  ; Format: 2 pixels per byte, even/odd banks
+   875                                  ; ============================================================================
+   876                                  draw_hline_packed:
+   877 000003CB 50                          push ax
+   878 000003CC 53                          push bx
+   879 000003CD 51                          push cx
+   880 000003CE 52                          push dx
+   881 000003CF 57                          push di
+   882 000003D0 56                          push si
+   883 000003D1 06                          push es
+   884                                      
+   885                                      ; Set ES to video segment
+   886 000003D2 BB00B0                      mov bx, VIDEO_SEG
+   887 000003D5 8EC3                        mov es, bx
+   888                                      
+   889 000003D7 89C6                        mov si, ax              ; SI = Y
+   890                                      
+   891                                      ; Clamp X (0-159)
+   892 000003D9 8B1E[2909]                  mov bx, [circle_x1]
+   893 000003DD 83FB00                      cmp bx, 0
+   894 000003E0 7D02                        jge .x1ok
+   895 000003E2 31DB                        xor bx, bx
+   896                                  .x1ok:
+   897 000003E4 81FB9F00                    cmp bx, 159
+   898 000003E8 7E03                        jle .x1ok2
+   899 000003EA BB9F00                      mov bx, 159
+   900                                  .x1ok2:
+   901 000003ED 891E[2909]                  mov [circle_x1], bx
+   902                                      
+   903 000003F1 8B1E[2B09]                  mov bx, [circle_x2]
+   904 000003F5 83FB00                      cmp bx, 0
+   905 000003F8 7D02                        jge .x2ok
+   906 000003FA 31DB                        xor bx, bx
+   907                                  .x2ok:
+   908 000003FC 81FB9F00                    cmp bx, 159
+   909 00000400 7E03                        jle .x2ok2
+   910 00000402 BB9F00                      mov bx, 159
+   911                                  .x2ok2:
+   912 00000405 891E[2B09]                  mov [circle_x2], bx
+   913                                      
+   914                                      ; Calculate bank and offset
+   915 00000409 89F0                        mov ax, si
+   916 0000040B A90100                      test ax, 1
+   917 0000040E 740C                        jz .even
+   918                                      
+   919                                      ; Odd: offset = 0x2000 + (Y/2)*80
+   920 00000410 D1E8                        shr ax, 1
+   921 00000412 BB5000                      mov bx, 80
+   922 00000415 F7E3                        mul bx
+   923 00000417 050020                      add ax, 0x2000
+   924 0000041A EB07                        jmp .gotbase
+   925                                      
+   926                                  .even:
+   927                                      ; Even: offset = (Y/2)*80
+   928 0000041C D1E8                        shr ax, 1
+   929 0000041E BB5000                      mov bx, 80
+   930 00000421 F7E3                        mul bx
+   931                                      
+   932                                  .gotbase:
+   933 00000423 89C7                        mov di, ax              ; DI = row base
+   934                                      
+   935                                      ; Draw pixels X1 to X2
+   936 00000425 8B0E[2909]                  mov cx, [circle_x1]
+   937                                      
+   938                                  .ploop:
+   939 00000429 3B0E[2B09]                  cmp cx, [circle_x2]
+   940 0000042D 772A                        ja .done
+   941                                      
+   942                                      ; Byte offset = X/2
+   943 0000042F 89C8                        mov ax, cx
+   944 00000431 D1E8                        shr ax, 1
+   945 00000433 57                          push di
+   946 00000434 01C7                        add di, ax
+   947                                      
+   948                                      ; Read byte
+   949 00000436 268A1D                      mov bl, [es:di]
+   950                                      
+   951                                      ; Check even/odd pixel
+   952 00000439 F6C101                      test cl, 1
+   953 0000043C 750D                        jnz .oddpix
+   954                                      
+   955                                      ; Even pixel (high nibble)
+   956 0000043E 80E30F                      and bl, 0x0F
+   957 00000441 A0[2809]                    mov al, [circle_color]
+   958 00000444 C0E004                      shl al, 4
+   959 00000447 08C3                        or bl, al
+   960 00000449 EB07                        jmp .write
+   961                                      
+   962                                  .oddpix:
+   963                                      ; Odd pixel (low nibble)
+   964 0000044B 80E3F0                      and bl, 0xF0
+   965 0000044E 0A1E[2809]                  or bl, [circle_color]
+   966                                      
+   967                                  .write:
+   968 00000452 26881D                      mov [es:di], bl
+   969 00000455 5F                          pop di
+   970 00000456 41                          inc cx
+   971 00000457 EBD0                        jmp .ploop
+   972                                      
+   973                                  .done:
+   974 00000459 07                          pop es
+   975 0000045A 5E                          pop si
+   976 0000045B 5F                          pop di
+   977 0000045C 5A                          pop dx
+   978 0000045D 59                          pop cx
+   979 0000045E 5B                          pop bx
+   980 0000045F 58                          pop ax
+   981 00000460 C3                          ret
+   982                                  
+   983                                  ; ============================================================================
+   984                                  ; generate_random_palette - Generate 16 TRUE RANDOM colors
+   985                                  ; Each color is encoded as 2 bytes for the 6355 chip palette format
+   986                                  ; Hardware supports 512 colors (3 bits per channel = 8 levels each)
+   987                                  ; Format: Byte 1 = Red (bits 0-2), Byte 2 = Green (bits 4-6) | Blue (bits 0-2)
+   988                                  ; FIXED: Color 0 is always BLACK (for border), colors 1-15 are random
+   989                                  ; ============================================================================
+   990                                  generate_random_palette:
+   991 00000461 50                          push ax
+   992 00000462 53                          push bx
+   993 00000463 51                          push cx
+   994 00000464 57                          push di
+   995                                      
+   996 00000465 BF[2D09]                    mov di, palette
+   997                                      
+   998                                      ; Color 0 = BLACK (for border)
+   999 00000468 C60500                      mov byte [di], 0x00     ; Red = 0
+  1000 0000046B 47                          inc di
+  1001 0000046C C60500                      mov byte [di], 0x00     ; Green = 0, Blue = 0
+  1002 0000046F 47                          inc di
+  1003                                      
+  1004                                      ; Randomize colors 1-15
+  1005 00000470 B90F00                      mov cx, 15
+  1006                                      
+  1007                                  .gen_loop:
+  1008                                      ; Generate random Red (0-7, stored in bits 0-2)
+  1009 00000473 E8B001                      call random_byte
+  1010 00000476 2407                        and al, 0x07            ; 3 bits = 0-7
+  1011 00000478 8805                        mov [di], al            ; Store Red byte
+  1012 0000047A 47                          inc di
+  1013                                      
+  1014                                      ; Generate random Green (0-7) and Blue (0-7)
+  1015 0000047B E8A801                      call random_byte
+  1016 0000047E 88C3                        mov bl, al
+  1017 00000480 80E307                      and bl, 0x07            ; Blue in bits 0-2
+  1018                                      
+  1019 00000483 E8A001                      call random_byte
+  1020 00000486 2407                        and al, 0x07            ; Green 0-7
+  1021 00000488 C0E004                      shl al, 4               ; Shift to bits 4-6
+  1022 0000048B 08D8                        or al, bl               ; Combine: Green (high nibble) | Blue (low nibble)
+  1023 0000048D 8805                        mov [di], al            ; Store GB byte
+  1024 0000048F 47                          inc di
+  1025                                      
+  1026 00000490 E2E1                        loop .gen_loop
+  1027                                      
+  1028 00000492 5F                          pop di
+  1029 00000493 59                          pop cx
+  1030 00000494 5B                          pop bx
+  1031 00000495 58                          pop ax
+  1032 00000496 C3                          ret
+  1033                                  
+  1034                                  ; ============================================================================
+  1035                                  ; draw_gradient - Show 16 dithered shades of a single color
+  1036                                  ; Uses 8 palette entries with dithering to simulate 16 shades
+  1037                                  ; Press D repeatedly to cycle: Red → Green → Blue → Gray → Red...
+  1038                                  ;
+  1039                                  ; Shades 0,2,4,6,8,10,12,14 = solid colors (palette 0-7)
+  1040                                  ; Shades 1,3,5,7,9,11,13,15 = dithered between adjacent palette colors
+  1041                                  ; ============================================================================
+  1042                                  draw_gradient:
+  1043 00000497 50                          push ax
+  1044 00000498 53                          push bx
+  1045 00000499 51                          push cx
+  1046 0000049A 52                          push dx
+  1047 0000049B 57                          push di
+  1048 0000049C 56                          push si
+  1049 0000049D 06                          push es
+  1050                                      
+  1051                                      ; Set up palette based on current mode
+  1052 0000049E E8C600                      call setup_gradient_palette
+  1053 000004A1 E8A3FC                      call set_palette
+  1054                                      
+  1055                                      ; Clear and draw 16 bands with dithering
+  1056 000004A4 E888FC                      call clear_screen
+  1057                                      
+  1058 000004A7 B800B0                      mov ax, VIDEO_SEG
+  1059 000004AA 8EC0                        mov es, ax
+  1060                                      
+  1061                                      ; Each band is 12 rows tall (16 * 12 = 192 rows, 8 rows black at bottom)
+  1062 000004AC 31F6                        xor si, si              ; SI = row counter (0-199)
+  1063                                      
+  1064                                  .row_loop:
+  1065                                      ; Calculate base offset for this row
+  1066 000004AE 89F0                        mov ax, si
+  1067 000004B0 D1E8                        shr ax, 1               ; AX = row / 2
+  1068 000004B2 BB5000                      mov bx, 80
+  1069 000004B5 F7E3                        mul bx                  ; AX = (row/2) * 80
+  1070 000004B7 89C7                        mov di, ax
+  1071 000004B9 F7C60100                    test si, 1
+  1072 000004BD 7404                        jz .even_row
+  1073 000004BF 81C70020                    add di, 0x2000
+  1074                                  .even_row:
+  1075                                      
+  1076                                      ; Calculate shade = row / 12 (gives 0-15)
+  1077 000004C3 89F0                        mov ax, si
+  1078 000004C5 B30C                        mov bl, 12
+  1079 000004C7 F6F3                        div bl                  ; AL = shade (0-15)
+  1080 000004C9 3C0F                        cmp al, 15
+  1081 000004CB 7602                        jbe .shade_ok
+  1082 000004CD B00F                        mov al, 15
+  1083                                  .shade_ok:
+  1084 000004CF 88C3                        mov bl, al              ; BL = shade (0-15)
+  1085                                      
+  1086                                      ; Determine if solid or dithered
+  1087                                      ; Even shades (0,2,4,...) = solid palette color (shade/2)
+  1088                                      ; Odd shades (1,3,5,...) = dither between (shade/2) and (shade/2 + 1)
+  1089 000004D1 F6C301                      test bl, 1
+  1090 000004D4 7513                        jnz .dithered_row
+  1091                                      
+  1092                                      ; Solid row: color = shade / 2
+  1093 000004D6 88D8                        mov al, bl
+  1094 000004D8 D0E8                        shr al, 1               ; AL = palette index (0-7)
+  1095 000004DA 88C4                        mov ah, al
+  1096 000004DC C0E404                      shl ah, 4
+  1097 000004DF 08E0                        or al, ah               ; AL = packed solid color
+  1098                                      
+  1099                                      ; Fill row with solid color
+  1100 000004E1 B95000                      mov cx, 80
+  1101 000004E4 FC                          cld
+  1102 000004E5 F3AA                        rep stosb
+  1103 000004E7 EB30                        jmp .next_row
+  1104                                      
+  1105                                  .dithered_row:
+  1106                                      ; Dithered row: alternate between color1 and color2
+  1107                                      ; color1 = shade / 2, color2 = shade / 2 + 1 (clamped to 7)
+  1108 000004E9 88D8                        mov al, bl
+  1109 000004EB D0E8                        shr al, 1               ; AL = color1 (0-7)
+  1110 000004ED 88C1                        mov cl, al              ; CL = color1
+  1111 000004EF FEC0                        inc al
+  1112 000004F1 3C07                        cmp al, 7
+  1113 000004F3 7602                        jbe .col2_ok
+  1114 000004F5 B007                        mov al, 7
+  1115                                  .col2_ok:
+  1116 000004F7 88C5                        mov ch, al              ; CH = color2
+  1117                                      
+  1118                                      ; 1-pixel checkerboard dithering:
+  1119                                      ; Pattern A: (color1 << 4) | color2 = pixel0=c1, pixel1=c2
+  1120                                      ; Pattern B: (color2 << 4) | color1 = pixel0=c2, pixel1=c1
+  1121                                      ; Use same pattern for entire row, swap on alternate rows
+  1122 000004F9 88C8                        mov al, cl
+  1123 000004FB C0E004                      shl al, 4
+  1124 000004FE 08E8                        or al, ch               ; AL = pattern A
+  1125 00000500 88C3                        mov bl, al              ; BL = pattern A
+  1126                                      
+  1127                                      ; Choose pattern based on row number for vertical dithering
+  1128 00000502 F7C60100                    test si, 1
+  1129 00000506 7409                        jz .use_pattern_a
+  1130                                      ; Odd row: use pattern B (swapped nibbles)
+  1131 00000508 88E8                        mov al, ch
+  1132 0000050A C0E004                      shl al, 4
+  1133 0000050D 08C8                        or al, cl               ; AL = pattern B
+  1134 0000050F 88C3                        mov bl, al
+  1135                                  .use_pattern_a:
+  1136                                      
+  1137                                      ; Fill entire row with same pattern (creates 1-pixel checkerboard)
+  1138 00000511 88D8                        mov al, bl
+  1139 00000513 B95000                      mov cx, 80
+  1140 00000516 FC                          cld
+  1141 00000517 F3AA                        rep stosb
+  1142                                      
+  1143                                  .next_row:
+  1144 00000519 46                          inc si
+  1145 0000051A 81FEC000                    cmp si, 192             ; Only fill 192 rows (16 bands × 12)
+  1146 0000051E 728E                        jb .row_loop
+  1147                                      
+  1148                                      ; Cycle to next mode for next D press: 0=Red, 1=Green, 2=Blue, 3=Gray
+  1149 00000520 FE06[2509]                  inc byte [gradient_mode]
+  1150 00000524 803E[2509]04                cmp byte [gradient_mode], 4
+  1151 00000529 7205                        jb .mode_ok
+  1152 0000052B C606[2509]00                mov byte [gradient_mode], 0  ; Wrap back to red
+  1153                                  .mode_ok:
+  1154                                      
+  1155 00000530 07                          pop es
+  1156 00000531 5E                          pop si
+  1157 00000532 5F                          pop di
+  1158 00000533 5A                          pop dx
+  1159 00000534 59                          pop cx
+  1160 00000535 5B                          pop bx
+  1161 00000536 58                          pop ax
+  1162 00000537 C3                          ret
+  1163                                  
+  1164                                  ; ============================================================================
+  1165                                  ; setup_test_palette - Set palette for test pattern
+  1166                                  ; Colors 0-7: 8 true grey levels (R=G=B, from 0 to 7)
+  1167                                  ; Colors 8-15: CGA bright colors (for color boxes)
+  1168                                  ; ============================================================================
+  1169                                  setup_test_palette:
+  1170 00000538 50                          push ax
+  1171 00000539 53                          push bx
+  1172 0000053A 51                          push cx
+  1173 0000053B 57                          push di
+  1174                                      
+  1175 0000053C BF[2D09]                    mov di, palette
+  1176                                      
+  1177                                      ; Colors 0-7: Grey levels (R=G=B from 0 to 7)
+  1178 0000053F 31DB                        xor bx, bx              ; BX = intensity 0-7
+  1179                                  .grey_loop:
+  1180 00000541 881D                        mov [di], bl            ; R = intensity
+  1181 00000543 47                          inc di
+  1182 00000544 88D8                        mov al, bl
+  1183 00000546 C0E004                      shl al, 4               ; G in bits 4-6
+  1184 00000549 08D8                        or al, bl               ; B in bits 0-2
+  1185 0000054B 8805                        mov [di], al            ; G=B=intensity
+  1186 0000054D 47                          inc di
+  1187 0000054E 43                          inc bx
+  1188 0000054F 83FB08                      cmp bx, 8
+  1189 00000552 72ED                        jb .grey_loop
+  1190                                      
+  1191                                      ; Colors 8-15: Copy CGA bright colors (from cga_colors offset 16)
+  1192 00000554 BE[0906]                    mov si, cga_colors + 16 ; Start at color 8 in CGA palette
+  1193 00000557 B91000                      mov cx, 16              ; 8 colors × 2 bytes
+  1194                                  .bright_loop:
+  1195 0000055A 8A04                        mov al, [si]
+  1196 0000055C 8805                        mov [di], al
+  1197 0000055E 46                          inc si
+  1198 0000055F 47                          inc di
+  1199 00000560 E2F8                        loop .bright_loop
+  1200                                      
+  1201 00000562 5F                          pop di
+  1202 00000563 59                          pop cx
+  1203 00000564 5B                          pop bx
+  1204 00000565 58                          pop ax
+  1205 00000566 C3                          ret
+  1206                                  
+  1207                                  ; ============================================================================
+  1208                                  ; setup_gradient_palette - Set palette for current gradient mode
+  1209                                  ; Mode 0: Red (R=0-7, G=0, B=0)
+  1210                                  ; Mode 1: Blue (R=0, G=0, B=0-7)
+  1211                                  ; Mode 2: Green (R=0, G=0-7, B=0)
+  1212                                  ; Mode 3: Gray (R=G=B=0-7)
+  1213                                  ; ============================================================================
+  1214                                  setup_gradient_palette:
+  1215 00000567 50                          push ax
+  1216 00000568 53                          push bx
+  1217 00000569 51                          push cx
+  1218 0000056A 57                          push di
+  1219                                      
+  1220 0000056B BF[2D09]                    mov di, palette
+  1221 0000056E 31DB                        xor bx, bx              ; BX = intensity 0-7
+  1222 00000570 8A0E[2509]                  mov cl, [gradient_mode]
+  1223                                      
+  1224                                  .pal_loop:
+  1225                                      ; Based on mode, set R and GB bytes
+  1226 00000574 80F900                      cmp cl, 0
+  1227 00000577 740C                        je .mode_red
+  1228 00000579 80F901                      cmp cl, 1
+  1229 0000057C 7410                        je .mode_blue
+  1230 0000057E 80F902                      cmp cl, 2
+  1231 00000581 7414                        je .mode_green
+  1232 00000583 EB20                        jmp .mode_gray
+  1233                                      
+  1234                                  .mode_red:
+  1235 00000585 881D                        mov [di], bl            ; R = intensity
+  1236 00000587 47                          inc di
+  1237 00000588 C60500                      mov byte [di], 0        ; G=0, B=0
+  1238 0000058B 47                          inc di
+  1239 0000058C EB24                        jmp .next_color
+  1240                                      
+  1241                                  .mode_blue:
+  1242 0000058E C60500                      mov byte [di], 0        ; R=0
+  1243 00000591 47                          inc di
+  1244 00000592 881D                        mov [di], bl            ; G=0, B=intensity
+  1245 00000594 47                          inc di
+  1246 00000595 EB1B                        jmp .next_color
+  1247                                      
+  1248                                  .mode_green:
+  1249 00000597 C60500                      mov byte [di], 0        ; R=0
+  1250 0000059A 47                          inc di
+  1251 0000059B 88D8                        mov al, bl
+  1252 0000059D C0E004                      shl al, 4               ; G in bits 4-6
+  1253 000005A0 8805                        mov [di], al            ; G=intensity, B=0
+  1254 000005A2 47                          inc di
+  1255 000005A3 EB0D                        jmp .next_color
+  1256                                      
+  1257                                  .mode_gray:
+  1258 000005A5 881D                        mov [di], bl            ; R = intensity
+  1259 000005A7 47                          inc di
+  1260 000005A8 88D8                        mov al, bl
+  1261 000005AA C0E004                      shl al, 4               ; G in bits 4-6
+  1262 000005AD 08D8                        or al, bl               ; B in bits 0-2
+  1263 000005AF 8805                        mov [di], al            ; G=B=intensity
+  1264 000005B1 47                          inc di
+  1265                                      
+  1266                                  .next_color:
+  1267 000005B2 43                          inc bx
+  1268 000005B3 83FB08                      cmp bx, 8
+  1269 000005B6 72BC                        jb .pal_loop
+  1270                                      
+  1271                                      ; Fill remaining palette entries (8-15) with black
+  1272 000005B8 B91000                      mov cx, 16              ; 8 colors × 2 bytes
+  1273 000005BB 30C0                        xor al, al
+  1274                                  .fill_rest:
+  1275 000005BD 8805                        mov [di], al
+  1276 000005BF 47                          inc di
+  1277 000005C0 E2FB                        loop .fill_rest
+  1278                                      
+  1279 000005C2 5F                          pop di
+  1280 000005C3 59                          pop cx
+  1281 000005C4 5B                          pop bx
+  1282 000005C5 58                          pop ax
+  1283 000005C6 C3                          ret
+  1284                                  
+  1285                                  ; ============================================================================
+  1286                                  ; reset_screen - Reset to startup state (CGA palette, black border, 16 bars)
+  1287                                  ; ============================================================================
+  1288                                  reset_screen:
+  1289 000005C7 E865FB                      call clear_screen
+  1290 000005CA E81900                      call set_cga_palette
+  1291 000005CD E877FB                      call set_palette
+  1292 000005D0 C606[2309]0A                mov byte [bar_width], 10
+  1293 000005D5 C606[2409]00                mov byte [border_color], 0
+  1294 000005DA 30C0                        xor al, al
+  1295                                      V6355_OUT PORT_COLOR    ; Reset border to black
+    49 000005DC 52                  <1>  push dx
+    50 000005DD BAD903              <1>  mov dx, %1
+    51 000005E0 EE                  <1>  out dx, al
+    52 000005E1 5A                  <1>  pop dx
+  1296 000005E2 E890FB                      call draw_color_bars
+  1297 000005E5 C3                          ret
+  1298                                  
+  1299                                  ; ============================================================================
+  1300                                  ; set_cga_palette - Set palette to standard CGA text mode colors
+  1301                                  ; Copies the 16 CGA colors to the palette buffer
+  1302                                  ; ============================================================================
+  1303                                  set_cga_palette:
+  1304 000005E6 51                          push cx
+  1305 000005E7 56                          push si
+  1306 000005E8 57                          push di
+  1307                                      
+  1308 000005E9 BE[F905]                    mov si, cga_colors
+  1309 000005EC BF[2D09]                    mov di, palette
+  1310 000005EF B92000                      mov cx, 32              ; 16 colors × 2 bytes
+  1311 000005F2 FC                          cld
+  1312 000005F3 F3A4                        rep movsb
+  1313                                      
+  1314 000005F5 5F                          pop di
+  1315 000005F6 5E                          pop si
+  1316 000005F7 59                          pop cx
+  1317 000005F8 C3                          ret
+  1318                                  
+  1319                                  ; ============================================================================
+  1320                                  ; Standard CGA text mode palette (16 colors)
+  1321                                  ; Format: Byte 1 = Red (bits 0-2), Byte 2 = Green (bits 4-6) | Blue (bits 0-2)
+  1322                                  ; ============================================================================
+  1323                                  cga_colors:
+  1324 000005F9 0000                        db 0x00, 0x00    ; 0:  Black
+  1325 000005FB 0005                        db 0x00, 0x05    ; 1:  Blue
+  1326 000005FD 0050                        db 0x00, 0x50    ; 2:  Green
+  1327 000005FF 0055                        db 0x00, 0x55    ; 3:  Cyan
+  1328 00000601 0500                        db 0x05, 0x00    ; 4:  Red
+  1329 00000603 0505                        db 0x05, 0x05    ; 5:  Magenta
+  1330 00000605 0520                        db 0x05, 0x20    ; 6:  Brown (dark yellow-orange)
+  1331 00000607 0555                        db 0x05, 0x55    ; 7:  Light Gray
+  1332 00000609 0222                        db 0x02, 0x22    ; 8:  Dark Gray
+  1333 0000060B 0227                        db 0x02, 0x27    ; 9:  Light Blue
+  1334 0000060D 0272                        db 0x02, 0x72    ; 10: Light Green
+  1335 0000060F 0277                        db 0x02, 0x77    ; 11: Light Cyan
+  1336 00000611 0722                        db 0x07, 0x22    ; 12: Light Red
+  1337 00000613 0727                        db 0x07, 0x27    ; 13: Light Magenta
+  1338 00000615 0770                        db 0x07, 0x70    ; 14: Yellow
+  1339 00000617 0777                        db 0x07, 0x77    ; 15: White
+  1340                                  
+  1341                                  ; ============================================================================
+  1342                                  ; init_random - Initialize random number generator from timer
+  1343                                  ; ============================================================================
+  1344                                  init_random:
+  1345 00000619 50                          push ax
+  1346 0000061A 52                          push dx
+  1347                                      
+  1348                                      ; Read timer tick count
+  1349 0000061B 31C0                        xor ax, ax
+  1350 0000061D CD1A                        int 0x1A                    ; Get timer ticks in CX:DX
+  1351                                      
+  1352                                      ; Use DX as initial seed
+  1353 0000061F 8916[2109]                  mov [rand_seed], dx
+  1354                                      
+  1355 00000623 5A                          pop dx
+  1356 00000624 58                          pop ax
+  1357 00000625 C3                          ret
+  1358                                  
+  1359                                  ; ============================================================================
+  1360                                  ; random_byte - Generate a pseudo-random byte
+  1361                                  ; Output: AL = random byte
+  1362                                  ; Uses linear congruential generator: seed = seed * 25173 + 13849
+  1363                                  ; ============================================================================
+  1364                                  random_byte:
+  1365 00000626 53                          push bx
+  1366 00000627 52                          push dx
+  1367                                      
+  1368 00000628 A1[2109]                    mov ax, [rand_seed]
+  1369 0000062B BB5562                      mov bx, 25173
+  1370 0000062E F7E3                        mul bx
+  1371 00000630 051936                      add ax, 13849
+  1372 00000633 A3[2109]                    mov [rand_seed], ax
+  1373                                      
+  1374                                      ; Use high byte for better randomness
+  1375 00000636 88E0                        mov al, ah
+  1376                                      
+  1377 00000638 5A                          pop dx
+  1378 00000639 5B                          pop bx
+  1379 0000063A C3                          ret
+  1380                                  
+  1381                                  ; ============================================================================
+  1382                                  ; wait_key - Wait for a key press
+  1383                                  ; Output: AL = ASCII code of key pressed
+  1384                                  ; ============================================================================
+  1385                                  wait_key:
+  1386 0000063B B400                        mov ah, 0x00
+  1387 0000063D CD16                        int 0x16                    ; BIOS keyboard read
+  1388 0000063F C3                          ret
+  1389                                  
+  1390                                  ; ============================================================================
+  1391                                  ; check_help_arg - Check if /? or /h was passed on command line
+  1392                                  ; Output: CF set if help requested, CF clear otherwise
+  1393                                  ; ============================================================================
+  1394                                  check_help_arg:
+  1395 00000640 56                          push si
+  1396                                      
+  1397                                      ; PSP command line: byte at 0x80 = length, 0x81+ = command tail
+  1398 00000641 BE8100                      mov si, 0x81
+  1399                                      
+  1400                                  .skip_spaces:
+  1401 00000644 AC                          lodsb
+  1402 00000645 3C20                        cmp al, ' '
+  1403 00000647 74FB                        je .skip_spaces
+  1404 00000649 3C0D                        cmp al, 0x0D                ; End of command line
+  1405 0000064B 7417                        je .no_help
+  1406                                      
+  1407                                      ; Check for / or -
+  1408 0000064D 3C2F                        cmp al, '/'
+  1409 0000064F 7406                        je .check_char
+  1410 00000651 3C2D                        cmp al, '-'
+  1411 00000653 7402                        je .check_char
+  1412 00000655 EB0D                        jmp .no_help
+  1413                                      
+  1414                                  .check_char:
+  1415 00000657 AC                          lodsb
+  1416                                      ; Check for ? or h or H
+  1417 00000658 3C3F                        cmp al, '?'
+  1418 0000065A 740B                        je .help_found
+  1419 0000065C 3C68                        cmp al, 'h'
+  1420 0000065E 7407                        je .help_found
+  1421 00000660 3C48                        cmp al, 'H'
+  1422 00000662 7403                        je .help_found
+  1423                                      
+  1424                                  .no_help:
+  1425 00000664 F8                          clc                         ; Clear carry = no help
+  1426 00000665 5E                          pop si
+  1427 00000666 C3                          ret
+  1428                                      
+  1429                                  .help_found:
+  1430 00000667 F9                          stc                         ; Set carry = help requested
+  1431 00000668 5E                          pop si
+  1432 00000669 C3                          ret
+  1433                                  
+  1434                                  ; ============================================================================
+  1435                                  ; print_help - Print help screen to console
+  1436                                  ; ============================================================================
+  1437                                  print_help:
+  1438 0000066A 50                          push ax
+  1439 0000066B 52                          push dx
+  1440                                      
+  1441 0000066C BA[7606]                    mov dx, help_text
+  1442 0000066F B409                        mov ah, 0x09                ; DOS print string
+  1443 00000671 CD21                        int 0x21
+  1444                                      
+  1445 00000673 5A                          pop dx
+  1446 00000674 58                          pop ax
+  1447 00000675 C3                          ret
+  1448                                  
+  1449                                  ; ============================================================================
+  1450                                  ; Data Section
+  1451                                  ; ============================================================================
+  1452                                  
+  1453                                  ; Help text ($ terminated for DOS function 09h)
+  1454                                  help_text:
+  1455 00000676 434F4C4F5242415253-         db 'COLORBARS.COM - Hidden graphics mode demo for Olivetti Prodest PC1', 13, 10
+  1455 0000067F 2E434F4D202D204869-
+  1455 00000688 6464656E2067726170-
+  1455 00000691 68696373206D6F6465-
+  1455 0000069A 2064656D6F20666F72-
+  1455 000006A3 204F6C697665747469-
+  1455 000006AC 2050726F6465737420-
+  1455 000006B5 5043310D0A         
+  1456 000006BA 48696464656E203136-         db 'Hidden 160x200x16 Graphics Mode', 13, 10
+  1456 000006C3 307832303078313620-
+  1456 000006CC 477261706869637320-
+  1456 000006D5 4D6F64650D0A       
+  1457 000006DB 5772697474656E2066-         db 'Written for NASM - NEC V40 (80186 compatible)', 13, 10
+  1457 000006E4 6F72204E41534D202D-
+  1457 000006ED 204E45432056343020-
+  1457 000006F6 28383031383620636F-
+  1457 000006FF 6D70617469626C6529-
+  1457 00000708 0D0A               
+  1458 0000070A 427920526574726F20-         db 'By Retro Erik - 2026', 13, 10
+  1458 00000713 4572696B202D203230-
+  1458 0000071C 32360D0A           
+  1459 00000720 0D0A                        db 13, 10
+  1460 00000722 436F6E74726F6C733A-         db 'Controls:', 13, 10
+  1460 0000072B 0D0A               
+  1461 0000072D 20205350414345202D-         db '  SPACE - Cycle palette colors (random from 512-color palette)', 13, 10
+  1461 00000736 204379636C65207061-
+  1461 0000073F 6C6574746520636F6C-
+  1461 00000748 6F7273202872616E64-
+  1461 00000751 6F6D2066726F6D2035-
+  1461 0000075A 31322D636F6C6F7220-
+  1461 00000763 70616C65747465290D-
+  1461 0000076C 0A                 
+  1462 0000076D 20205720202020202D-         db '  W     - Reset to startup screen (CGA palette, 16 bars)', 13, 10
+  1462 00000776 20526573657420746F-
+  1462 0000077F 207374617274757020-
+  1462 00000788 73637265656E202843-
+  1462 00000791 47412070616C657474-
+  1462 0000079A 652C20313620626172-
+  1462 000007A3 73290D0A           
+  1463 000007A7 20204120202020202D-         db '  A     - Cycle border color (0-15)', 13, 10
+  1463 000007B0 204379636C6520626F-
+  1463 000007B9 7264657220636F6C6F-
+  1463 000007C2 722028302D3135290D-
+  1463 000007CB 0A                 
+  1464 000007CC 20205120202020202D-         db '  Q     - Draw random colored circle(ish)', 13, 10
+  1464 000007D5 20447261772072616E-
+  1464 000007DE 646F6D20636F6C6F72-
+  1464 000007E7 656420636972636C65-
+  1464 000007F0 28697368290D0A     
+  1465 000007F7 20204420202020202D-         db '  D     - Gradient dither demo (cycles Red->Green->Blue->Gray)', 13, 10
+  1465 00000800 204772616469656E74-
+  1465 00000809 206469746865722064-
+  1465 00000812 656D6F20286379636C-
+  1465 0000081B 6573205265642D3E47-
+  1465 00000824 7265656E2D3E426C75-
+  1465 0000082D 652D3E47726179290D-
+  1465 00000836 0A                 
+  1466 00000837 20205420202020202D-         db '  T     - Draw test pattern (10x10 grid, 8 color boxes, gradient)', 13, 10
+  1466 00000840 204472617720746573-
+  1466 00000849 74207061747465726E-
+  1466 00000852 202831307831302067-
+  1466 0000085B 7269642C203820636F-
+  1466 00000864 6C6F7220626F786573-
+  1466 0000086D 2C206772616469656E-
+  1466 00000876 74290D0A           
+  1467 0000087A 20203020202020202D-         db '  0     - Set bar width to 10 pixels (fills entire screen width)', 13, 10
+  1467 00000883 205365742062617220-
+  1467 0000088C 776964746820746F20-
+  1467 00000895 313020706978656C73-
+  1467 0000089E 202866696C6C732065-
+  1467 000008A7 6E7469726520736372-
+  1467 000008B0 65656E207769647468-
+  1467 000008B9 290D0A             
+  1468 000008BC 2020312D392020202D-         db '  1-9   - Set bar width to 1-9 pixels (16 bars from left edge)', 13, 10
+  1468 000008C5 205365742062617220-
+  1468 000008CE 776964746820746F20-
+  1468 000008D7 312D3920706978656C-
+  1468 000008E0 732028313620626172-
+  1468 000008E9 732066726F6D206C65-
+  1468 000008F2 66742065646765290D-
+  1468 000008FB 0A                 
+  1469 000008FC 20204553432020202D-         db '  ESC   - Exit to DOS in text mode', 13, 10
+  1469 00000905 204578697420746F20-
+  1469 0000090E 444F5320696E207465-
+  1469 00000917 7874206D6F64650D0A 
+  1470 00000920 24                          db '$'
+  1471                                  
+  1472 00000921 0000                    rand_seed:      dw 0            ; Random number seed
+  1473 00000923 0A                      bar_width:      db 10           ; Bar width in pixels (1-10)
+  1474 00000924 00                      border_color:   db 0            ; Current border color (0-15)
+  1475 00000925 00                      gradient_mode:  db 0            ; Gradient color mode: 0=Red, 1=Green, 2=Blue, 3=Gray
+  1476 00000926 00                      orig_video_mode: db 0           ; Original video mode before program start
+  1477 00000927 07                      orig_text_attr: db 0x07         ; Original text attribute (default: light gray on black)
+  1478                                  
+  1479                                  ; Drawing variables (shared by circle and hline routines)
+  1480 00000928 00                      circle_color:   db 0            ; Current drawing color (0-15)
+  1481 00000929 0000                    circle_x1:      dw 0            ; Line start X coordinate
+  1482 0000092B 0000                    circle_x2:      dw 0            ; Line end X coordinate
+  1483                                  
+  1484                                  ; Palette buffer - 32 bytes (16 colors × 2 bytes each)
+  1485                                  ; Will be filled with random values
+  1486                                  palette:
+  1487 0000092D 00<rep 20h>                 times 32 db 0
+  1488                                  
+  1489                                  ; ============================================================================
+  1490                                  ; End of program
+  1491                                  ; ============================================================================
