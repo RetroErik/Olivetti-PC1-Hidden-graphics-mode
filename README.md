@@ -146,6 +146,8 @@ Interactive demonstration of the hidden 160×200×16 graphics mode.
 
 For the comprehensive V6355D Technical Reference covering all registers, palette programming, per-scanline techniques, hardware sprite, scrolling, and verified hardware findings, please contact the author Dag Erik Hagesæter (Retro Erik).
 
+The [Zenith SupersPort User/Technical Manual](https://archive.org/details/zds-supers-port-user-and-technical-manual) documents the V6355 registers, video modes, and pinout in Chapter 15. It describes the SupersPort implementation, which can differ from the PC1.
+
 ## Credits
 
 - **Author:** Dag Erik Hagesæter (Retro Erik)
